@@ -36,7 +36,6 @@ def refused(**fields):
 def db(monkeypatch):
     monkeypatch.setattr(settings, "API_KEYS", API_KEY)
     monkeypatch.setattr(settings, "REQUIRE_HMAC", False)
-    monkeypatch.setattr(settings, "ENFORCE_ORIGIN_CHECK", False)
 
     async def insert_like_postgres(db, *, events, created_by):
         if any(e["payload"].get("extra") == REFUSED_MARK for e in events):
@@ -45,6 +44,10 @@ def db(monkeypatch):
 
     monkeypatch.setattr(service._repo, "insert_new", AsyncMock(side_effect=insert_like_postgres))
     monkeypatch.setattr(service._repo, "find_payloads", AsyncMock(return_value={}))
+    # Applying events to the alert rules has its own tests (test_alert_services.py).
+    monkeypatch.setattr(service._cycles, "apply", AsyncMock())
+    # Alert types of the batch's alerts: none known unless a test says so.
+    monkeypatch.setattr(service._cycle_repo, "methods_of", AsyncMock(return_value={}))
 
     session = AsyncMock()
     savepoint = MagicMock()

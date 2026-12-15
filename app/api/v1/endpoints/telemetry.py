@@ -1,13 +1,10 @@
-from http import HTTPStatus
-
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.responses import MAX_BATCH_SIZE, MAX_BODY_BYTES, TELEMETRY_RESPONSES
 from app.core.errors import PlainErrorRoute
 from app.db.session import get_db
 from app.schemas.telemetry import TelemetryBatchRequest, TelemetryBatchResponse
-from app.services.exceptions import BatchTooLargeError, EmptyBatchError
 from app.services.telemetry_service import TelemetryService
 from app.utils.http import api_key_fingerprint
 
@@ -35,10 +32,18 @@ service = TelemetryService()
         "- `evento_id` repetido não é erro: é ignorado (vale o primeiro) e contado em `duplicados`.\n"
         "- Um segundo `alerta_encerrado` para o mesmo `alerta_id` volta em `rejeitados`.\n"
         "- `alerta_id` desconhecido não é motivo de rejeição.\n"
-        "- Validação: objeto JSON; `evento_id` e `alerta_id` UUID e não nulos; `evento` do "
-        "contrato v1; sem `alerta_tipo`, `alerta_origem`, `atualizacao_base_id` e `paciente_id`; "
-        "sem `\\u0000`, Unicode inválido, `NaN` ou `Infinity` em nenhum valor. Os demais campos "
-        "são armazenados como recebidos; `null` neles é aceito."
+        "- Validação do contrato v1 (spec 8.2 a 8.4): payload comum em todo evento "
+        "(`evento_id`, `evento`, `ocorrido_em` com fuso, `plugin_versao`, `formulario_versao`, "
+        "`alerta_id`, `atendimento_id`, `unidade_cnes` com 7 dígitos) e, exceto em "
+        "`alerta_encerrado`, `exibicao_id`, `profissional_id` e `profissional_categoria` "
+        "(enfermagem, medicina, odontologia, psicologia, outras). Campos próprios de cada evento "
+        "com os valores da spec 8.4; números e booleanos não são aceitos como texto.\n"
+        "- `feedback_enviado` segue o roteamento do modal (spec 4): pergunta da etapa 2 conforme "
+        "a resposta da etapa 1, opções da própria pergunta, sem repetição, P2-D com exatamente uma "
+        "opção, e resposta V1.x só em alerta vermelho, A1.x só em amarelo (quando o `alerta_id` é conhecido).\n"
+        "- Sem `alerta_tipo`, `alerta_origem`, `atualizacao_base_id` e `paciente_id`; sem `\\u0000`, "
+        "Unicode inválido, `NaN` ou `Infinity` em nenhum valor; os textos `undefined`, `null` e `NaN` "
+        "em identificadores contam como nulos. Campos fora do contrato são armazenados como recebidos."
     ),
     responses=TELEMETRY_RESPONSES,
 )
@@ -48,10 +53,6 @@ async def receive_events(
     db: AsyncSession = Depends(get_db),
 ) -> TelemetryBatchResponse:
     # ApiAuthMiddleware has already validated this header.
+    # An empty or oversized batch raises a DomainError: 422 / 413 (app.core.errors).
     created_by = api_key_fingerprint(request.headers["x-api-key"])
-    try:
-        return await service.receive_batch(db, events=payload.eventos, created_by=created_by)
-    except EmptyBatchError as e:
-        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(e))
-    except BatchTooLargeError as e:
-        raise HTTPException(status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE, detail=str(e))
+    return await service.receive_batch(db, events=payload.eventos, created_by=created_by)

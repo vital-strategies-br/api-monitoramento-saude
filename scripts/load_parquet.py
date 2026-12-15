@@ -13,10 +13,18 @@ This script populates the tables:
 - monitoramento.individuo_evento
 
 The event load is an idempotent upsert: the parquet is the source of
-truth for gera_alerta, and data_identificacao only moves forward. Requires
-migration V9, which creates the unique index for rows without a source. The
-final report shows how many events already in the database had no alert
-even though the parquet indicates one.
+truth for gera_alerta. data_identificacao is immutable and part of the event's
+identity (migration V13): a new identification date inserts a new event, it
+never updates an existing one. The final report shows how many events already
+in the database had no alert even though the parquet indicates one.
+
+Optional column: cnes_registro, the CNES of the unit behind the source record
+(the notifying unit of a SINAN report, or the primary care unit of the e-SUS
+APS visit). Rule RV-2 compares it for SINAN alerts. Requires migration V13.
+Events created by the management API (origem_carga = manual) are never updated.
+After the events, the load calls monitoramento.sincronizar_ciclos(): every new
+identification starts a new alert cycle (new alerta_id) and the previous one
+becomes substituido (RG-2).
 
 To read parquet, install the extra:
     pip install .[loader]
@@ -31,11 +39,16 @@ By default, the script uses the DATABASE_URL environment variable.
 
 import argparse
 import os
+import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable
 
 import psycopg
+
+# The rules version new alert cycles pin lives in the application code.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.services.display_rules import RULES_VERSION  # noqa: E402
 
 try:
     import pyarrow.parquet as pq
@@ -54,6 +67,11 @@ COLUMNS = [
     "banco_origem_identificacao",
     "id_registro_identificacao",
     "gera_alerta",
+]
+
+# Read when present; older parquets do not have it.
+OPTIONAL_COLUMNS = [
+    "cnes_registro",
 ]
 
 IDENTIFICATION_SOURCE_DATABASE_ENUM = set(["e-SUS APS", "Sinan - Violências"])
@@ -132,6 +150,13 @@ def _normalize_source_database(v):
     return s if s in IDENTIFICATION_SOURCE_DATABASE_ENUM else None
 
 
+def _normalize_cnes(v):
+    """7-digit CNES, or None (an empty or invalid unit never blocks a display)."""
+    s = _none_if_blank(v)
+    digits = "".join(ch for ch in s if ch.isdigit()) if s else ""
+    return digits.zfill(7) if 1 <= len(digits) <= 7 else None
+
+
 def _normalize_source_pair(database, record_id):
     database_n = _normalize_source_database(database)
     id_n = _none_if_blank(record_id)
@@ -161,6 +186,7 @@ def load_parquet_file(
 
     pf = pq.ParquetFile(file_path)
     _validate_columns(file_path, pf.schema.names)
+    read_columns = COLUMNS + [c for c in OPTIONAL_COLUMNS if c in pf.schema.names]
 
     rows_copied = 0
     rows_skipped = 0
@@ -181,27 +207,28 @@ def load_parquet_file(
                 valor_identificador TEXT NOT NULL,
                 banco_origem_identificacao monitoramento.banco_origem_identificacao_enum,
                 id_registro_identificacao TEXT,
-                gera_alerta BOOLEAN DEFAULT FALSE
+                gera_alerta BOOLEAN DEFAULT FALSE,
+                cnes_registro TEXT
             ) ON COMMIT DROP;
             """
         )
 
         with cur.copy(
-            f"COPY {TEMP_TABLE} (id_pessoa, tipo_evento, metodo_identificacao, data_identificacao, tipo_identificador, valor_identificador, banco_origem_identificacao, id_registro_identificacao, gera_alerta) FROM STDIN"
+            f"COPY {TEMP_TABLE} (id_pessoa, tipo_evento, metodo_identificacao, data_identificacao, tipo_identificador, valor_identificador, banco_origem_identificacao, id_registro_identificacao, gera_alerta, cnes_registro) FROM STDIN"
         ) as copy:
-            for batch in pf.iter_batches(batch_size=batch_size, columns=COLUMNS):
+            for batch in pf.iter_batches(batch_size=batch_size, columns=read_columns):
                 cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-                for (
-                    id_pessoa,
-                    tipo_evento,
-                    metodo_identificacao,
-                    data_identificacao,
-                    tipo_identificador,
-                    valor_identificador,
-                    banco_origem_identificacao,
-                    id_registro_identificacao,
-                    gera_alerta,
-                ) in zip(*cols):
+                for values in zip(*cols):
+                    row = dict(zip(read_columns, values))
+                    id_pessoa = row["id_pessoa"]
+                    tipo_evento = row["tipo_evento"]
+                    metodo_identificacao = row["metodo_identificacao"]
+                    data_identificacao = row["data_identificacao"]
+                    tipo_identificador = row["tipo_identificador"]
+                    valor_identificador = row["valor_identificador"]
+                    banco_origem_identificacao = row["banco_origem_identificacao"]
+                    id_registro_identificacao = row["id_registro_identificacao"]
+                    gera_alerta = row["gera_alerta"]
                     if id_pessoa is None:
                         continue
 
@@ -232,6 +259,7 @@ def load_parquet_file(
                                 database_n,
                                 record_id_n,
                                 gera_alerta,
+                                _normalize_cnes(row.get("cnes_registro")),
                             )
                         )
                         rows_copied += 1
@@ -306,13 +334,16 @@ def load_parquet_file(
              AND s.tipo_evento         = ie.tipo_evento
              AND s.metodo_identificacao = ie.metodo_identificacao
              AND s.banco_origem_identificacao IS NOT DISTINCT FROM ie.banco_origem_identificacao
-             AND s.id_registro_identificacao  IS NOT DISTINCT FROM ie.id_registro_identificacao;
+             AND s.id_registro_identificacao  IS NOT DISTINCT FROM ie.id_registro_identificacao
+             AND s.data_identificacao  = ie.data_identificacao;
             """
         )
         alerts_fixed, people_alerts_fixed = cur.fetchone()
 
-        # Upsert in two branches, one per partial unique index: V4 covers
-        # rows with a source set, V9 those with a null source.
+        # Upsert in two branches, one per partial unique index (V13): one for
+        # rows with a source set, one for rows with a null source. Both include
+        # data_identificacao, so a new date inserts a new event and an existing
+        # event only gets gera_alerta and cnes_registro refreshed.
         cur.execute(
             f"""
             WITH origem AS (
@@ -320,27 +351,31 @@ def load_parquet_file(
                     id_pessoa,
                     tipo_evento,
                     metodo_identificacao,
-                    max(data_identificacao) AS data_identificacao,
+                    data_identificacao,
                     banco_origem_identificacao,
                     id_registro_identificacao,
-                    bool_or(gera_alerta)    AS gera_alerta
+                    bool_or(gera_alerta)    AS gera_alerta,
+                    max(cnes_registro)      AS cnes_registro
                 FROM {TEMP_TABLE}
                 WHERE banco_origem_identificacao IS NOT NULL
                   AND id_registro_identificacao  IS NOT NULL
-                GROUP BY id_pessoa, tipo_evento, metodo_identificacao,
+                GROUP BY id_pessoa, tipo_evento, metodo_identificacao, data_identificacao,
                          banco_origem_identificacao, id_registro_identificacao
             ), upsert AS (
                 INSERT INTO monitoramento.individuo_evento AS ie
                     (individuo_id, tipo_evento, metodo_identificacao, data_identificacao,
-                     banco_origem_identificacao, id_registro_identificacao, gera_alerta)
+                     banco_origem_identificacao, id_registro_identificacao, gera_alerta,
+                     cnes_registro)
                 SELECT * FROM origem
                 ON CONFLICT (individuo_id, tipo_evento, metodo_identificacao,
-                             banco_origem_identificacao, id_registro_identificacao)
+                             banco_origem_identificacao, id_registro_identificacao,
+                             data_identificacao)
                     WHERE id_registro_identificacao  IS NOT NULL
                       AND banco_origem_identificacao IS NOT NULL
                 DO UPDATE SET
-                    gera_alerta        = EXCLUDED.gera_alerta,
-                    data_identificacao = GREATEST(ie.data_identificacao, EXCLUDED.data_identificacao)
+                    gera_alerta   = EXCLUDED.gera_alerta,
+                    cnes_registro = COALESCE(EXCLUDED.cnes_registro, ie.cnes_registro)
+                WHERE ie.origem_carga = 'linkage'
                 RETURNING (xmax = 0) AS inserido
             )
             SELECT
@@ -358,16 +393,18 @@ def load_parquet_file(
                     id_pessoa,
                     tipo_evento,
                     metodo_identificacao,
-                    max(data_identificacao) AS data_identificacao,
-                    bool_or(gera_alerta)    AS gera_alerta
+                    data_identificacao,
+                    bool_or(gera_alerta)    AS gera_alerta,
+                    max(cnes_registro)      AS cnes_registro
                 FROM {TEMP_TABLE}
                 WHERE banco_origem_identificacao IS NULL
                    OR id_registro_identificacao  IS NULL
-                GROUP BY id_pessoa, tipo_evento, metodo_identificacao
+                GROUP BY id_pessoa, tipo_evento, metodo_identificacao, data_identificacao
             ), upsert AS (
                 INSERT INTO monitoramento.individuo_evento AS ie
                     (individuo_id, tipo_evento, metodo_identificacao, data_identificacao,
-                     banco_origem_identificacao, id_registro_identificacao, gera_alerta)
+                     banco_origem_identificacao, id_registro_identificacao, gera_alerta,
+                     cnes_registro)
                 SELECT
                     id_pessoa,
                     tipo_evento,
@@ -375,14 +412,16 @@ def load_parquet_file(
                     data_identificacao,
                     NULL::monitoramento.banco_origem_identificacao_enum,
                     NULL::text,
-                    gera_alerta
+                    gera_alerta,
+                    cnes_registro
                 FROM sem_origem
-                ON CONFLICT (individuo_id, tipo_evento, metodo_identificacao)
+                ON CONFLICT (individuo_id, tipo_evento, metodo_identificacao, data_identificacao)
                     WHERE id_registro_identificacao  IS NULL
                       AND banco_origem_identificacao IS NULL
                 DO UPDATE SET
-                    gera_alerta        = EXCLUDED.gera_alerta,
-                    data_identificacao = GREATEST(ie.data_identificacao, EXCLUDED.data_identificacao)
+                    gera_alerta   = EXCLUDED.gera_alerta,
+                    cnes_registro = COALESCE(EXCLUDED.cnes_registro, ie.cnes_registro)
+                WHERE ie.origem_carga = 'linkage'
                 RETURNING (xmax = 0) AS inserido
             )
             SELECT
@@ -395,6 +434,10 @@ def load_parquet_file(
 
         events_inserted = inserted_with_source + inserted_without_source
         events_updated = updated_with_source + updated_without_source
+
+        # New identifications (new events) start new alert cycles (RG-2).
+        cur.execute("SELECT monitoramento.sincronizar_ciclos(%s);", (RULES_VERSION,))
+        cycles_created = cur.fetchone()[0]
 
         # setval is not transactional: in dry-run it would advance the sequence
         # counting individuals that the rollback will discard.
@@ -418,6 +461,7 @@ def load_parquet_file(
         "eventos_atualizados": events_updated,
         "alertas_corrigidos": alerts_fixed,
         "pessoas_alerta_corrigidas": people_alerts_fixed,
+        "ciclos_criados": cycles_created,
     }
 
 

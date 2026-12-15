@@ -1,6 +1,6 @@
 import asyncio
 from datetime import date
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -27,7 +27,6 @@ def make_event(method="modelo_semantica_explicita"):
 def setup_request(monkeypatch):
     monkeypatch.setattr(settings, "API_KEYS", "test-api-key")
     monkeypatch.setattr(settings, "REQUIRE_HMAC", False)
-    monkeypatch.setattr(settings, "ENFORCE_ORIGIN_CHECK", False)
     db = AsyncMock()
     monkeypatch.setattr(service._relation_repo, "find_individuals", AsyncMock(return_value=[7]))
     monkeypatch.setattr(service._relation_repo, "find_identification_event", AsyncMock(return_value=make_event()))
@@ -143,23 +142,47 @@ def test_failed_positive_transaction_returns_500(setup_request, failure):
         db.commit.assert_not_awaited()
 
 
-def test_repository_records_distinct_identifiers_and_response_snapshot():
+def test_repository_records_distinct_identifiers_and_response():
     db = AsyncMock()
     alert_id = uuid4()
-    # AsyncSession.execute returns a synchronous result object.
-    db.execute.return_value = Mock()
-    db.execute.return_value.scalar_one.return_value = alert_id
-    result = asyncio.run(AlertRepository().record_response(
+    repo = AlertRepository()
+    repo._cycles.ensure_current_cycle = AsyncMock(return_value=alert_id)
+    result = asyncio.run(repo.record_response(
         db, event=make_event(), endpoint="/api/v1/relacao/violencia",
         identifier_pairs=[("cpf", "123"), ("cpf", "123"), ("cns", "456")],
     ))
     assert result == alert_id
+    # The alerta_id is the current cycle of the event's patient and method.
+    assert repo._cycles.ensure_current_cycle.call_args.kwargs == {
+        "individuo_evento_id": 12, "regras_versao": "v1",
+    }
     calls = db.execute.call_args_list
-    snapshot = calls[1].args[0].compile().params
-    assert snapshot["alerta_id"] == alert_id
-    assert snapshot["metodo_identificacao"] == "modelo_semantica_explicita"
-    assert snapshot["data_identificacao"] == date(2026, 10, 1)
-    identifiers = calls[2].args[1]
-    assert len(identifiers) == 2
-    assert all(row["resposta_id"] == snapshot["id"] for row in identifiers)
+    response = calls[0].args[0].compile().params
+    # V13 (design V2): no event snapshot; the event is reached through alerta_id.
+    assert (response["alerta_id"], response["endpoint"]) == (alert_id, "/api/v1/relacao/violencia")
+    assert "metodo_identificacao" not in response
+    identifiers = calls[1].args[1]
+    assert sorted((i["tipo_identificador"], i["valor_identificador"]) for i in identifiers) == [
+        ("cns", "456"), ("cpf", "123"),
+    ]
+    assert all(row["resposta_id"] == response["id"] for row in identifiers)
     db.commit.assert_not_awaited()
+
+
+def test_conflict_log_never_contains_identifier_values(setup_request, caplog):
+    _, client = setup_request
+    service._relation_repo.find_individuals.return_value = [1, 2]
+    with caplog.at_level("WARNING", logger="app.metricas"):
+        assert request_alert(client).status_code == 409
+    [entry] = [r.getMessage() for r in caplog.records if "identificadores_conflitantes" in r.getMessage()]
+    assert "12345678901" not in entry and "700000000000000" not in entry
+    assert '"tipos_identificador":["cns","cpf"]' in entry
+
+
+@pytest.mark.parametrize("valor", ["...", "undefined"])
+def test_relation_refuses_identifier_empty_after_normalization(setup_request, valor):
+    _, client = setup_request
+    response = client.post("/api/v1/relacao/violencia", headers={"X-API-Key": "test-api-key"},
+                           json={"identificadores": [{"tipo": "cpf", "valor": valor}]})
+    assert response.status_code == 422
+    service._relation_repo.find_individuals.assert_not_awaited()

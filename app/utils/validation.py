@@ -5,8 +5,8 @@ from typing import Any
 
 from app.core import messages
 
-# FastAPI prefixes body errors with this location; it is not a field name.
-_BODY_LOC = "body"
+# FastAPI prefixes request errors with where the value came from; it is not a field name.
+_REQUEST_LOCS = {"body", "query", "path"}
 # Error types whose location is a byte position, not a field.
 _POSITIONAL_ERRORS = {"json_invalid"}
 _MISSING = "missing"
@@ -16,7 +16,10 @@ def error_field(error: Mapping[str, Any]) -> str | None:
     """Dotted field path of a Pydantic/FastAPI error, or None for whole-body errors."""
     if error["type"] in _POSITIONAL_ERRORS:
         return None
-    path = [str(part) for part in error["loc"] if part != _BODY_LOC]
+    loc = list(error["loc"])
+    if loc and loc[0] in _REQUEST_LOCS:
+        loc = loc[1:]
+    path = [str(part) for part in loc]
     return ".".join(path) or (error.get("ctx") or {}).get("campo") or None
 
 

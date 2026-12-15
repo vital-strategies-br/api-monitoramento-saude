@@ -1,27 +1,20 @@
-from datetime import date, datetime
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Index, Text, Uuid, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
 
 
-class Alert(Base):
-    __tablename__ = "alerta"
-    __table_args__ = {"schema": "monitoramento"}
-
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    individuo_evento_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("monitoramento.individuo_evento.id"),
-        nullable=False, unique=True,
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(),
-    )
-
-
 class AlertResponse(Base):
+    """Every answer the API gave about an alert cycle (V13).
+
+    /relacao/violencia rows leave the five display columns null. Display
+    decisions (/alertas/exibicao) fill them, and are written only when an
+    alert was evaluated. The source event is reached through alerta_id.
+    """
+
     __tablename__ = "alerta_resposta"
     __table_args__ = (
         Index("idx_alerta_resposta_alerta_data", "alerta_id", "served_at"),
@@ -29,19 +22,21 @@ class AlertResponse(Base):
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    alerta_id: Mapped[UUID] = mapped_column(ForeignKey("monitoramento.alerta.id"))
+    alerta_id: Mapped[UUID] = mapped_column(ForeignKey("monitoramento.alert_cycle.alerta_id"))
     endpoint: Mapped[str] = mapped_column(Text)
     served_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(),
     )
-    tipo_evento: Mapped[str] = mapped_column(Text)
-    metodo_identificacao: Mapped[str] = mapped_column(Text)
-    data_identificacao: Mapped[date] = mapped_column(Date)
-    banco_origem_identificacao: Mapped[str | None] = mapped_column(Text)
-    id_registro_identificacao: Mapped[str | None] = mapped_column(Text)
+    profissional_id: Mapped[str | None] = mapped_column(Text)
+    unidade_cnes: Mapped[str | None] = mapped_column(Text)
+    atendimento_id: Mapped[str | None] = mapped_column(Text)
+    exibir: Mapped[bool | None] = mapped_column(Boolean)
+    motivo_nao_exibir: Mapped[str | None] = mapped_column(Text)
 
 
 class AlertResponseIdentifier(Base):
+    """Normalized identifiers submitted to /relacao/violencia. Never written for display decisions."""
+
     __tablename__ = "alerta_resposta_identificador"
     __table_args__ = (
         Index("idx_alerta_resposta_identificador_lookup",

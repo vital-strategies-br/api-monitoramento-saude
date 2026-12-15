@@ -7,7 +7,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core import messages
 from app.core.config import settings
-from app.utils.http import client_ip, error_response, is_public_request
+from app.utils.http import client_ip, error_response, is_public_path
 
 
 class FixedWindowRateLimiter:
@@ -40,6 +40,11 @@ class FixedWindowRateLimiter:
 
 
 rate_limiter = FixedWindowRateLimiter()
+# Management limits (contract ch. 6, Vital spec 9.2), applied by the routes.
+# Each limiter keeps one window size, so each dimension has its own instance.
+management_query_limiter = FixedWindowRateLimiter()   # GET /alertas, per usuario_id
+management_write_limiter = FixedWindowRateLimiter()   # create/remove/reactivate, per usuario_id
+management_key_limiter = FixedWindowRateLimiter()     # every management call, per API key
 
 
 class RateLimitMiddleware:
@@ -75,6 +80,6 @@ class RateLimitMiddleware:
         return (
             scope["type"] == "http"
             and settings.RATE_LIMIT_ENABLED
-            and not is_public_request(scope["method"], scope["path"])
+            and not is_public_path(scope["path"])
             and client_ip(scope) not in settings.rate_limit_exempt_ips_list()
         )

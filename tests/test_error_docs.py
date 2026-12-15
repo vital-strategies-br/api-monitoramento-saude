@@ -14,6 +14,7 @@ from app.api.v1.endpoints.telemetry import service
 from app.core.config import settings
 from app.db.session import get_db
 from app.main import app
+from app.schemas.telemetry import EXAMPLE_EVENT
 
 PATH = "/api/v1/telemetria/eventos"
 API_KEY = "test-api-key"
@@ -37,13 +38,14 @@ def client(monkeypatch):
     monkeypatch.setattr(settings, "API_KEYS", API_KEY)
     monkeypatch.setattr(settings, "API_SECRET", SECRET)
     monkeypatch.setattr(settings, "REQUIRE_HMAC", False)
-    monkeypatch.setattr(settings, "ENFORCE_ORIGIN_CHECK", False)
 
     async def insert_all(db, *, events, created_by):
         return {e["evento_id"] for e in events}
 
     monkeypatch.setattr(service._repo, "insert_new", AsyncMock(side_effect=insert_all))
     monkeypatch.setattr(service._repo, "find_payloads", AsyncMock(return_value={}))
+    monkeypatch.setattr(service._cycle_repo, "methods_of", AsyncMock(return_value={}))
+    monkeypatch.setattr(service._cycles, "apply", AsyncMock())
 
     async def override_db():
         yield AsyncMock()
@@ -56,7 +58,8 @@ def client(monkeypatch):
 
 
 def ev(**fields):
-    return {"evento_id": str(uuid4()), "evento": "alerta_aberto", "alerta_id": ALERTA, **fields}
+    """A valid `alerta_aberto` (common payload of spec 8.2), with overrides."""
+    return {**EXAMPLE_EVENT, "evento_id": str(uuid4()), "evento": "alerta_aberto", "alerta_id": ALERTA, **fields}
 
 
 def post(client, body: bytes, **headers):
@@ -124,10 +127,10 @@ def test_documented_401s(client, openapi, monkeypatch):
 
 
 def test_documented_403(client, openapi, monkeypatch):
-    monkeypatch.setattr(settings, "ENFORCE_ORIGIN_CHECK", True)
-    monkeypatch.setattr(settings, "ALLOWED_ORIGINS", "chrome-extension://permitida")
-    response = post(client, orjson.dumps({"eventos": [ev()]}), Origin="https://outra.example")
-    assert (response.status_code, response.json()) == (403, documented(openapi, 403)["origem"])
+    # The key is valid only from Pitang's backend IP; the test client calls from elsewhere.
+    monkeypatch.setattr(settings, "API_KEY_ALLOWED_IPS", {API_KEY: ["203.0.113.10"]})
+    response = post(client, orjson.dumps({"eventos": [ev()]}))
+    assert (response.status_code, response.json()) == (403, documented(openapi, 403)["ip"])
 
 
 def test_documented_429_has_retry_after(client, openapi, monkeypatch):
@@ -156,7 +159,7 @@ def test_documented_500(client, openapi):
 
 def test_documented_rejections_example_is_reproducible(client, openapi):
     example = documented(openapi, 200)["rejeicoes"]
-    closure = ev(evento="alerta_encerrado", alerta_id=str(uuid4()))
+    closure = ev(evento="alerta_encerrado", alerta_id=str(uuid4()), motivo_encerramento="negou_explicitamente")
     events = [
         orjson.dumps({"evento": "alerta_aberto", "alerta_id": ALERTA}),
         orjson.dumps(ev(alerta_id=None)),

@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.individual_event import IndividualEvent
 from app.models.individual_identifier import IndividualIdentifier
+from app.services.display_rules import ALERT_KINDS
 
 
 class RelationRepository:
@@ -36,10 +37,11 @@ class RelationRepository:
         individual_id: int,
         event_type: str,
     ) -> IndividualEvent | None:
+        # Same priority as the display decision: red SINAN, red e-SUS APS, yellow.
         priority = case(
-            (IndividualEvent.metodo_identificacao == "notificacao_sinan", 0),
-            (IndividualEvent.metodo_identificacao == "modelo_semantica_explicita", 1),
-            else_=2,
+            *((IndividualEvent.metodo_identificacao == method, kind.prioridade)
+              for method, kind in ALERT_KINDS.items()),
+            else_=len(ALERT_KINDS) + 1,
         )
 
         q = (

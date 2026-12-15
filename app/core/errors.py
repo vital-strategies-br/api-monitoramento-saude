@@ -3,15 +3,16 @@ from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any
 
-import orjson
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 # FastAPI raises Starlette's HTTPException (the base class) for unparseable bodies.
 from starlette.exceptions import HTTPException
 from fastapi.routing import APIRoute
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from app.core import messages
+from app.core.logging import log_event
+from app.services.exceptions import DomainError
 from app.utils.http import error_response
 from app.utils.validation import format_error
 
@@ -42,14 +43,13 @@ class PlainErrorRoute(APIRoute):
         return plain_error_handler
 
 
+async def domain_exception_handler(request: Request, exc: Exception) -> Response:
+    """An expected refusal (404, 409, 413, 422...) raised anywhere below a route."""
+    assert isinstance(exc, DomainError)
+    return JSONResponse(exc.body(), status_code=exc.status_code)
+
+
 async def internal_exception_handler(request: Request, exc: Exception) -> Response:
-    logger.exception(
-        orjson.dumps(
-            {
-                "event": "internal_error",
-                "method": request.method,
-                "path": request.url.path,
-            }
-        ).decode()
-    )
+    log_event(logger, logging.ERROR, "internal_error", exc_info=True,
+              method=request.method, path=request.url.path)
     return error_response(HTTPStatus.INTERNAL_SERVER_ERROR, messages.INTERNAL_ERROR)
