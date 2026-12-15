@@ -1,24 +1,60 @@
 from http import HTTPStatus
-from typing import Annotated, Literal
+from typing import List, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.schemas.common import IdentificationMethod, IdentifierList, identifier_pairs
-from app.services.exceptions import ConflictingIdentifiersError
 from app.services.relation_service import RelationService
+from app.services.exceptions import ConflictingIdentifiersError
 
 router = APIRouter(tags=["relacao"])
 service = RelationService()
 
 EventType = Literal["violencia"]
+IdentificationMethodType = Literal[
+    "notificacao_sinan",
+    "modelo_semantica_explicita",
+    "modelo_classificacao_provavel",
+]
+
+
+class Identificador(BaseModel):
+    tipo: str = Field(
+        ...,
+        description="Tipo do identificador (ex.: cpf, cns).",
+        examples=["cpf", "cns"],
+    )
+    valor: str = Field(
+        ...,
+        description="Valor do identificador. Para `cpf` e `cns`, o valor é normalizado removendo caracteres não numéricos.",
+        examples=["123.456.789-01"],
+    )
+
+    @field_validator("valor")
+    @classmethod
+    def normalize_value(cls, v: str, info):
+        id_type = info.data.get("tipo")
+        if id_type in {"cpf", "cns"}:
+            return "".join(ch for ch in v if ch.isdigit())
+        return v.strip()
 
 
 class RelacaoRequest(BaseModel):
-    identificadores: IdentifierList
+    identificadores: List[Identificador] = Field(
+        ...,
+        description="Lista de identificadores a serem consultados. Mínimo: 1. Máximo: 10.",
+    )
+
+    @model_validator(mode="after")
+    def validate_identifier_limit(self):
+        if not self.identificadores:
+            raise ValueError("É necessário informar ao menos um identificador")
+        if len(self.identificadores) > 10:
+            raise ValueError("Máximo de 10 identificadores por requisição")
+        return self
 
 
 class RelacaoResponse(BaseModel):
@@ -44,7 +80,7 @@ class RelacaoResponse(BaseModel):
         description="Identificador estável do alerta retornado; nulo quando não há relação.",
         examples=["3f6c2a1e-8b4d-4c2f-9a7e-1d2b3c4d5e6f"],
     )
-    metodo_identificacao: IdentificationMethod | None = Field(
+    metodo_identificacao: IdentificationMethodType | None = Field(
         None,
         description="Método que foi usado para verificar a relação.",
         examples=["modelo_semantica_explicita", "modelo_classificacao_provavel", "notificacao_sinan"],
@@ -66,6 +102,16 @@ class RelacaoResponse(BaseModel):
     )
 
 
+class RelationConflictError(BaseModel):
+    detail: str = Field(
+        ...,
+        examples=["Identificadores informados correspondem a mais de um indivíduo."],
+    )
+    code: Literal["IDENTIFICADORES_CONFLITANTES"] = Field(
+        ..., examples=["IDENTIFICADORES_CONFLITANTES"]
+    )
+
+
 @router.post(
     "/relacao/{tipo_evento}",
     response_model=RelacaoResponse,
@@ -84,20 +130,25 @@ class RelacaoResponse(BaseModel):
     },
 )
 async def relacao(
-    tipo_evento: Annotated[EventType, Path(description="Tipo do evento que será consultado.", examples=["violencia"])],
-    payload: RelacaoRequest,
-    request: Request,
+    tipo_evento: EventType = Path(
+        ...,
+        description="Tipo do evento que será consultado.",
+        examples=["violencia"],
+    ),
+    payload: RelacaoRequest = ...,
+    request: Request = ...,
     db: AsyncSession = Depends(get_db),
 ) -> RelacaoResponse:
+    identifier_pairs = [(i.tipo, i.valor) for i in payload.identificadores]
+
     try:
         alert = await service.find_related_event(
             db,
-            endpoint=request.url.path,
+            endpoint=str(request.url.path),
             event_type=tipo_evento,
-            identifier_pairs=identifier_pairs(payload.identificadores),
+            identifier_pairs=identifier_pairs,
         )
     except ConflictingIdentifiersError as e:
-        # This route keeps its original 409 body ({"code", "message"} under detail).
         raise HTTPException(
             status_code=HTTPStatus.CONFLICT,
             detail={"code": "IDENTIFICADORES_CONFLITANTES", "message": str(e)},

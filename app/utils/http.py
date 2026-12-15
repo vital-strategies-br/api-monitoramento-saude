@@ -14,12 +14,16 @@ PUBLIC_PATH_PREFIXES = (
 
 
 def is_public_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in PUBLIC_PATH_PREFIXES)
+
+
+def is_public_request(method: str, path: str) -> bool:
     """Public paths skip auth, rate limit and body limit.
 
     OPTIONS is not exempt: the API answers no CORS (Vital spec 9.1), so a
     browser pre-flight is just another unauthenticated call.
     """
-    return any(path == p or path.startswith(p + "/") for p in PUBLIC_PATH_PREFIXES)
+    return is_public_path(path)
 
 
 def client_ip(scope: Scope) -> str:

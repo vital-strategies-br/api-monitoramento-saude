@@ -161,7 +161,7 @@ def test_documented_display_answers(client, services, openapi):
 
 
 def test_documented_display_errors(client, services, openapi):
-    services["decide"].side_effect = ConflictingIdentifiersError()
+    services["decide"].side_effect = ConflictingIdentifiersError([1, 2])
     response = client.post(EXIBICAO, json=EXIBICAO_BODY, headers=HEADERS)
     assert (response.status_code, response.json()) == (409, documented(openapi, EXIBICAO, "post", 409)["conflito"])
 

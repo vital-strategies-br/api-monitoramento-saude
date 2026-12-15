@@ -21,25 +21,29 @@ class DomainError(Exception):
 
 
 class ConflictingIdentifiersError(DomainError):
-    """The identifiers of one query belong to more than one individual."""
-
-    def __init__(self) -> None:
+    def __init__(self, individual_ids: list[int]) -> None:
+        self.individual_ids = individual_ids
         super().__init__(messages.CONFLICTING_IDENTIFIERS)
 
 
 # --- telemetry batch envelope -----------------------------------------------------------
 
-class EmptyBatchError(DomainError):
+class InvalidBatchError(DomainError):
+    """Telemetry batch envelope violates the batch size contract."""
+
+
+class EmptyBatchError(InvalidBatchError):
     status_code = HTTPStatus.UNPROCESSABLE_ENTITY
 
     def __init__(self) -> None:
         super().__init__(messages.EMPTY_BATCH)
 
 
-class BatchTooLargeError(DomainError):
+class BatchTooLargeError(InvalidBatchError):
     status_code = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
 
     def __init__(self, max_size: int) -> None:
+        self.max_size = max_size
         super().__init__(messages.BATCH_TOO_LARGE.format(max_eventos=max_size))
 
 

@@ -23,7 +23,7 @@ from starlette.responses import Response
 from app.core import messages
 from app.core.config import settings
 from app.core.logging import log_event
-from app.utils.http import api_key_fingerprint, client_ip, error_response, is_public_path
+from app.utils.http import api_key_fingerprint, client_ip, error_response, is_public_request
 from app.utils.text import sha256_hex
 
 logger = logging.getLogger("app.auth")
@@ -82,7 +82,7 @@ rejections = RejectionTracker()
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if is_public_path(request.url.path):
+        if is_public_request(request.method, request.url.path):
             return await call_next(request)
 
         api_key = request.headers.get("x-api-key")

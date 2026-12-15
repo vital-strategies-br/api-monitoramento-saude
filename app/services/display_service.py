@@ -7,6 +7,7 @@ an alert was evaluated (spec 6.2) and the daily count by reason for every query.
 
 import logging
 from dataclasses import dataclass, replace
+from datetime import date
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +49,7 @@ class DisplayService:
     async def decide(self, db: AsyncSession, query: DisplayQuery) -> DisplayAnswer:
         individuals = await self._relation_repo.find_individuals(db, identifier_pairs=query.identifier_pairs)
         if len(individuals) > 1:
-            raise ConflictingIdentifiersError()
+            raise ConflictingIdentifiersError(individuals)
 
         cycles = (
             await self._cycle_repo.current_cycles_for_display(
@@ -86,7 +87,7 @@ class DisplayService:
             await self._metrics_repo.increment_daily(
                 db, endpoint=query.endpoint, event_type=EVENT_TYPE,
                 identification_method=cycle.state.codigo if cycle else None,
-                positive=decision.exibir,
+                day=date.today(), positive=decision.exibir,
                 reason_not_shown=decision.motivo_nao_exibir,
             )
             await db.commit()

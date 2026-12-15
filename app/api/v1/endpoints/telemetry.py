@@ -1,10 +1,13 @@
-from fastapi import APIRouter, Depends, Request
+from http import HTTPStatus
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.responses import MAX_BATCH_SIZE, MAX_BODY_BYTES, TELEMETRY_RESPONSES
 from app.core.errors import PlainErrorRoute
 from app.db.session import get_db
 from app.schemas.telemetry import TelemetryBatchRequest, TelemetryBatchResponse
+from app.services.exceptions import BatchTooLargeError, EmptyBatchError
 from app.services.telemetry_service import TelemetryService
 from app.utils.http import api_key_fingerprint
 
@@ -53,6 +56,11 @@ async def receive_events(
     db: AsyncSession = Depends(get_db),
 ) -> TelemetryBatchResponse:
     # ApiAuthMiddleware has already validated this header.
-    # An empty or oversized batch raises a DomainError: 422 / 413 (app.core.errors).
+    # ApiAuthMiddleware has already validated this header.
     created_by = api_key_fingerprint(request.headers["x-api-key"])
-    return await service.receive_batch(db, events=payload.eventos, created_by=created_by)
+    try:
+        return await service.receive_batch(db, events=payload.eventos, created_by=created_by)
+    except EmptyBatchError as e:
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(e))
+    except BatchTooLargeError as e:
+        raise HTTPException(status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE, detail=str(e))

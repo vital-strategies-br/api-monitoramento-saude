@@ -4,13 +4,13 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
+import orjson
 from pydantic import ValidationError
 from sqlalchemy.exc import DataError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import messages
 from app.core.config import settings
-from app.core.logging import log_event
 from app.db.repositories.telemetry_repo import TelemetryEventRepository
 from app.models.telemetry_event import ALERT_CLOSED_EVENT
 from app.db.repositories.cycle_repo import CycleRepository
@@ -197,7 +197,7 @@ class TelemetryService:
             # the JSONB payload). The bulk insert is the transaction's first statement,
             # so rolling back loses nothing; retry event by event to isolate the culprit.
             await db.rollback()
-            log_event(logger, logging.WARNING, "telemetria_lote_reprocessado", erro=_db_error(exc))
+            _log(logging.WARNING, {"event": "telemetria_lote_reprocessado", "erro": _db_error(exc)})
             inserted, refused = await self._insert_each(db, candidates, created_by=created_by)
         outcome.accepted += len(inserted)
         for candidate in refused:
@@ -237,16 +237,26 @@ class TelemetryService:
                     )
             except DataError as exc:
                 refused.append(candidate)
-                log_event(logger, logging.WARNING, "telemetria_evento_nao_armazenavel",
-                          evento_id=candidate.event.evento_id, evento=candidate.event.evento,
-                          erro=_db_error(exc))
+                _log(logging.WARNING, {
+                    "event": "telemetria_evento_nao_armazenavel",
+                    "evento_id": str(candidate.event.evento_id),
+                    "evento": candidate.event.evento,
+                    "erro": _db_error(exc),
+                })
         return inserted, refused
 
     @staticmethod
     def _log_batch(total: int, outcome: _BatchOutcome) -> None:
-        log_event(logger, logging.INFO, "telemetria_lote_recebido",
-                  total=total, aceitos=outcome.accepted, duplicados=outcome.duplicates,
-                  rejeitados=[r.model_dump() for r in outcome.rejected])
+        _log(logging.INFO, {
+            "event": "telemetria_lote_recebido",
+            "total": total,
+            "aceitos": outcome.accepted,
+            "duplicados": outcome.duplicates,
+            "rejeitados": [
+                {"evento_id": r.evento_id, "campo": r.campo, "mensagem": r.mensagem}
+                for r in outcome.rejected
+            ],
+        })
 
 
 def _raw_evento_id(raw: Any) -> str | None:
@@ -257,8 +267,11 @@ def _raw_evento_id(raw: Any) -> str | None:
 
 def _reject_repeated_closure(outcome: _BatchOutcome, raw: Any, event: TelemetryEventIn) -> None:
     outcome.reject(raw, _ALERTA_ID, messages.CLOSURE_ALREADY_RECORDED)
-    log_event(logger, logging.WARNING, "telemetria_encerramento_repetido",
-              evento_id=event.evento_id, alerta_id=event.alerta_id)
+    _log(logging.WARNING, {
+        "event": "telemetria_encerramento_repetido",
+        "evento_id": str(event.evento_id),
+        "alerta_id": str(event.alerta_id),
+    })
 
 
 def _log_if_divergent(event: TelemetryEventIn, *, stored: dict[str, Any], received: dict[str, Any]) -> None:
@@ -268,11 +281,18 @@ def _log_if_divergent(event: TelemetryEventIn, *, stored: dict[str, Any], receiv
     """
     differing = sorted(k for k in stored.keys() | received.keys() if stored.get(k) != received.get(k))
     if differing:
-        log_event(logger, logging.WARNING, "telemetria_duplicado_divergente",
-                  evento_id=event.evento_id, evento=event.evento, campos_divergentes=differing)
+        _log(logging.WARNING, {
+            "event": "telemetria_duplicado_divergente",
+            "evento_id": str(event.evento_id),
+            "evento": event.evento,
+            "campos_divergentes": differing,
+        })
 
 
 def _db_error(exc: DataError) -> str:
     """Name of the driver error (e.g. UntranslatableCharacter); never its text, which can echo values."""
     return type(exc.orig).__name__
 
+
+def _log(level: int, entry: dict[str, Any]) -> None:
+    logger.log(level, orjson.dumps(entry).decode())

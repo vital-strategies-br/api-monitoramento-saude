@@ -5,7 +5,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core import messages
 from app.core.config import settings
-from app.utils.http import error_response, is_public_path
+from app.utils.http import error_response, is_public_request
 
 
 class BodySizeLimitMiddleware:
@@ -20,20 +20,16 @@ class BodySizeLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or is_public_path(scope["path"]):
+        if scope["type"] != "http" or is_public_request(scope["method"], scope["path"]):
             await self.app(scope, receive, send)
             return
 
         limit = settings.MAX_REQUEST_BODY_BYTES
-
-        async def too_large() -> None:
-            response = error_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                                      messages.BODY_TOO_LARGE.format(max_bytes=limit))
-            await response(scope, receive, send)
+        too_large = error_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, messages.BODY_TOO_LARGE.format(max_bytes=limit))
 
         declared = Headers(scope=scope).get("content-length", "")
         if declared.isdigit() and int(declared) > limit:
-            await too_large()
+            await too_large(scope, receive, send)
             return
 
         body = bytearray()
@@ -44,7 +40,7 @@ class BodySizeLimitMiddleware:
                 return
             body.extend(message.get("body", b""))
             if len(body) > limit:
-                await too_large()
+                await too_large(scope, receive, send)
                 return
             more_body = message.get("more_body", False)
 

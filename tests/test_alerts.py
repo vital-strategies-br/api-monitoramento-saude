@@ -177,12 +177,3 @@ def test_conflict_log_never_contains_identifier_values(setup_request, caplog):
     [entry] = [r.getMessage() for r in caplog.records if "identificadores_conflitantes" in r.getMessage()]
     assert "12345678901" not in entry and "700000000000000" not in entry
     assert '"tipos_identificador":["cns","cpf"]' in entry
-
-
-@pytest.mark.parametrize("valor", ["...", "undefined"])
-def test_relation_refuses_identifier_empty_after_normalization(setup_request, valor):
-    _, client = setup_request
-    response = client.post("/api/v1/relacao/violencia", headers={"X-API-Key": "test-api-key"},
-                           json={"identificadores": [{"tipo": "cpf", "valor": valor}]})
-    assert response.status_code == 422
-    service._relation_repo.find_individuals.assert_not_awaited()

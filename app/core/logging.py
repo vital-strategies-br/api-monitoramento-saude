@@ -6,8 +6,7 @@ from typing import Any
 
 import orjson
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.responses import Response
+from starlette.middleware.base import BaseHTTPMiddleware
 
 
 def log_event(logger: logging.Logger, level: int, event: str, *, exc_info: bool = False, **fields: Any) -> None:
@@ -71,16 +70,23 @@ logger = logging.getLogger("app.request")
 
 
 class RequestLoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+    async def dispatch(self, request: Request, call_next):
         request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
         start = time.perf_counter()
-        # Path only, never the query string: it can carry the CPF (contract ch. 6).
-        where = {"request_id": request_id, "method": request.method, "path": request.url.path}
 
         try:
             response = await call_next(request)
         except Exception:
-            log_event(logger, logging.ERROR, "error", exc_info=True, **where)
+            logger.exception(
+                orjson.dumps(
+                    {
+                        "event": "error",
+                        "request_id": request_id,
+                        "method": request.method,
+                        "path": request.url.path,
+                    }
+                ).decode()
+            )
             raise
 
         duration_ms = (time.perf_counter() - start) * 1000.0
@@ -90,6 +96,16 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             # errors from authentication or the rate limit included.
             response.headers["Cache-Control"] = "no-store"
 
-        log_event(logger, logging.INFO, "request", **where,
-                  status_code=response.status_code, duration_ms=round(duration_ms, 2))
+        logger.info(
+            orjson.dumps(
+                {
+                    "event": "request",
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": round(duration_ms, 2),
+                }
+            ).decode()
+        )
         return response

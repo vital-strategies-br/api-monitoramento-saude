@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass
+from datetime import date
 from uuid import UUID
 
+import orjson
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.logging import log_event
 from app.db.repositories.alert_repo import AlertRepository
 from app.db.repositories.metrics_repo import MetricsRepository
 from app.db.repositories.relation_repo import RelationRepository
@@ -40,14 +41,19 @@ class RelationService:
         )
 
         if len(individuals) > 1:
-            log_event(
-                logger, logging.WARNING, "identificadores_conflitantes",
-                tipo_evento=event_type, individuos=individuals,
-                # Types only: CPF and CNS values never reach a log (contract ch. 7).
-                tipos_identificador=sorted({kind for kind, _ in identifier_pairs}),
+            logger.warning(
+                orjson.dumps(
+                    {
+                        "event": "identificadores_conflitantes",
+                        "tipo_evento": event_type,
+                        "individuos": individuals,
+                        # Types only: CPF and CNS values never reach a log (contract ch. 7).
+                        "tipos_identificador": sorted({kind for kind, _ in identifier_pairs}),
+                    }
+                ).decode()
             )
             await self._record_negative_metric(db, endpoint=endpoint, event_type=event_type)
-            raise ConflictingIdentifiersError()
+            raise ConflictingIdentifiersError(individuals)
 
         event = (
             await self._relation_repo.find_identification_event(
@@ -73,7 +79,7 @@ class RelationService:
             await self._metrics_repo.increment_daily(
                 db, endpoint=endpoint, event_type=event_type,
                 identification_method=event.metodo_identificacao,
-                positive=True,
+                day=date.today(), positive=True,
             )
             await db.commit()
         except Exception:
@@ -95,10 +101,18 @@ class RelationService:
                 endpoint=endpoint,
                 event_type=event_type,
                 identification_method=None,
+                day=date.today(),
                 positive=False,
             )
             await db.commit()
         except Exception:
-            log_event(logger, logging.ERROR, "metric_write_failed", exc_info=True,
-                      endpoint=endpoint, tipo_evento=event_type)
+            logger.exception(
+                orjson.dumps(
+                    {
+                        "event": "metric_write_failed",
+                        "endpoint": endpoint,
+                        "tipo_evento": event_type,
+                    }
+                ).decode()
+            )
             await db.rollback()

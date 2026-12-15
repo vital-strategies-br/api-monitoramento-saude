@@ -51,7 +51,7 @@ app = FastAPI(
 if settings.ENV == "prod" and not settings.REQUIRE_IP_ALLOWLIST:
     logging.getLogger("app.auth").warning(
         '{"event":"ip_allowlist_desligada","detalhe":"REQUIRE_IP_ALLOWLIST is off in production '
-        '(Vital spec 9.1 makes it mandatory once Pitang provides its outbound IP)"}'
+        '(Vital spec 9.1 makes it mandatory once Pitang`s IP is added)"}'
     )
 
 # The last middleware added runs first. Request order:
@@ -67,12 +67,12 @@ keep_nulls_in_examples(app)
 
 
 @app.get("/health", tags=["health"])
-async def health() -> dict[str, str]:
+async def health():
     return {"status": "ok"}
 
 
 @app.get("/health/db", tags=["health"])
-async def health_db() -> dict[str, str]:
+async def health_db():
     ok = await db_ping()
     return (
         {"status": "ok", "database": "up"}

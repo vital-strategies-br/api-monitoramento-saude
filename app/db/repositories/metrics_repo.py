@@ -12,7 +12,7 @@ class MetricsRepository:
         endpoint: str,
         event_type: str,
         identification_method: str | None,
-        day: date | None = None,
+        day: date,
         positive: bool,
         reason_not_shown: str | None = None,
     ) -> None:
@@ -37,7 +37,7 @@ class MetricsRepository:
                 "tipo_evento": event_type,
                 "metodo_identificacao": identification_method or "n_a",
                 "motivo_nao_exibir": reason_not_shown or "n_a",
-                "data": day or date.today(),
+                "data": day,
                 "pos": 1 if positive else 0,
             },
         )
