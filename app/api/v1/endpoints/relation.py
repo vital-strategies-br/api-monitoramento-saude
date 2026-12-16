@@ -164,5 +164,6 @@ async def relacao(
         metodo_identificacao=event.metodo_identificacao,
         data_identificacao=str(event.data_identificacao),
         banco_origem_identificacao=event.banco_origem_identificacao,
-        id_registro_identificacao=event.id_registro_identificacao,
+        # An admin-created alert's event carries a placeholder record id: never expose it.
+        id_registro_identificacao=None if event.origem_carga == "manual" else event.id_registro_identificacao,
     )

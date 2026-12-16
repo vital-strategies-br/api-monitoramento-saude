@@ -1,17 +1,34 @@
-import hmac
-import time
-import hashlib
-from http import HTTPStatus
-from typing import Iterable, Optional
+"""Authentication of every non-public route (Vital spec 9.1).
 
-from starlette.middleware.base import BaseHTTPMiddleware
+Layers, in order: API key, source IP allowed for that key, then X-Timestamp and
+X-Signature (HMAC-SHA256) when HMAC is on. There is no origin rule and no CORS:
+only Pitang's backend calls the API.
+
+Every rejection is logged with the key's fingerprint (never the key) and the
+path (never the query string). Several rejections in a row from the same key
+log an ERROR that monitoring turns into a notice to the Vital team.
+"""
+
+import hashlib
+import hmac
+import logging
+import time
+from http import HTTPStatus
+from typing import Any, Iterable, Optional
+
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
 
 from app.core import messages
 from app.core.config import settings
-from app.utils.http import error_response, is_public_request
+from app.core.logging import log_event
+from app.utils.http import api_key_fingerprint, client_ip, error_response, is_public_request
 from app.utils.text import sha256_hex
+
+logger = logging.getLogger("app.auth")
+
+NO_KEY = "sem_chave"
 
 
 def _normalize_timestamp(ts_raw: str) -> Optional[int]:
@@ -39,53 +56,80 @@ def _compute_hmac_hex(secret: str, signing_string: str) -> str:
     return mac.hexdigest()
 
 
+class RejectionTracker:
+    """Counts consecutive rejections per key, in process memory (like the rate limit)."""
+
+    MAX_TRACKED = 10_000  # bounds memory when callers send many random keys
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def rejected(self, client: str) -> int:
+        if len(self._counts) >= self.MAX_TRACKED and client not in self._counts:
+            self._counts.clear()
+        self._counts[client] = self._counts.get(client, 0) + 1
+        return self._counts[client]
+
+    def accepted(self, client: str) -> None:
+        self._counts.pop(client, None)
+
+    def reset(self) -> None:
+        self._counts.clear()
+
+
+rejections = RejectionTracker()
+
+
 class ApiAuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next) -> Response:
-        # 0-1) Skip pre-flight and public paths
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if is_public_request(request.method, request.url.path):
             return await call_next(request)
 
-        # 2) Origin validation (complements CORS; easy to disable via env)
-        if settings.ENFORCE_ORIGIN_CHECK:
-            origin = request.headers.get("origin")
-            allowed = set(settings.allowed_origins_list())
-
-            if origin and allowed and origin not in allowed:
-                return error_response(HTTPStatus.FORBIDDEN, messages.ORIGIN_NOT_ALLOWED)
-
-        # 3) API key (header)
         api_key = request.headers.get("x-api-key")
         valid_keys: Iterable[str] = settings.api_keys_list()
         if not api_key or api_key not in valid_keys:
-            return error_response(HTTPStatus.UNAUTHORIZED, messages.UNAUTHORIZED)
-        
-        # 4) Decide whether HMAC is required
-        if not settings.hmac_required:
-            return await call_next(request)
+            return self._reject(request, api_key, HTTPStatus.UNAUTHORIZED, messages.UNAUTHORIZED, "api_key_invalida")
 
-        # 5) Timestamp (anti-replay)
+        if not settings.ip_allowed(api_key, client_ip(request.scope)):
+            return self._reject(request, api_key, HTTPStatus.FORBIDDEN, messages.IP_NOT_ALLOWED, "ip_nao_permitido")
+
+        if settings.hmac_required:
+            refusal = await self._check_signature(request)
+            if refusal is not None:
+                return self._reject(request, api_key, HTTPStatus.UNAUTHORIZED, *refusal)
+
+        rejections.accepted(api_key_fingerprint(api_key))
+        return await call_next(request)
+
+    @staticmethod
+    async def _check_signature(request: Request) -> tuple[str, str] | None:
+        """(message, log reason) when X-Timestamp or X-Signature is refused, else None."""
         ts_raw = request.headers.get("x-timestamp")
         ts_seconds = _normalize_timestamp(ts_raw) if ts_raw else None
         if ts_seconds is None:
-            return error_response(HTTPStatus.UNAUTHORIZED, messages.TIMESTAMP_INVALID)
+            return messages.TIMESTAMP_INVALID, "timestamp_invalido"
 
-        now = int(time.time())
-        if abs(now - ts_seconds) > settings.TIMESTAMP_TOLERANCE_SECONDS:
-            return error_response(HTTPStatus.UNAUTHORIZED, messages.TIMESTAMP_STALE)
+        if abs(int(time.time()) - ts_seconds) > settings.TIMESTAMP_TOLERANCE_SECONDS:
+            return messages.TIMESTAMP_STALE, "timestamp_expirado"
 
-        # 6) Body hash
-        body_bytes = await request.body()
-        body_hash = sha256_hex(body_bytes)
-
-        # 7) HMAC signature
         signature = request.headers.get("x-signature")
         if not signature or not settings.API_SECRET:
-            return error_response(HTTPStatus.UNAUTHORIZED, messages.SIGNATURE_MISSING)
+            return messages.SIGNATURE_MISSING, "assinatura_ausente"
 
-        signing_string = _build_signing_string(request, ts_seconds, body_hash)
-        expected = _compute_hmac_hex(settings.API_SECRET, signing_string)
-
+        body_hash = sha256_hex(await request.body())
+        expected = _compute_hmac_hex(settings.API_SECRET, _build_signing_string(request, ts_seconds, body_hash))
         if not hmac.compare_digest(signature, expected):
-            return error_response(HTTPStatus.UNAUTHORIZED, messages.SIGNATURE_INVALID)
+            return messages.SIGNATURE_INVALID, "assinatura_invalida"
+        return None
 
-        return await call_next(request)
+    @staticmethod
+    def _reject(request: Request, api_key: str | None, status: HTTPStatus, message: str, reason: str) -> Response:
+        client = api_key_fingerprint(api_key) if api_key else NO_KEY
+        ip = client_ip(request.scope)
+        details: dict[str, Any] = {"motivo": reason, "status": int(status), "cliente": client, "ip": ip,
+                   "method": request.method, "path": request.url.path}
+        log_event(logger, logging.WARNING, "acesso_rejeitado", **details)
+        count = rejections.rejected(client)
+        if count % settings.AUTH_REJECTION_ALERT_THRESHOLD == 0:
+            log_event(logger, logging.ERROR, "rejeicoes_consecutivas", **details, quantidade=count)
+        return error_response(status, message)

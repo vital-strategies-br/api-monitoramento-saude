@@ -36,7 +36,6 @@ def _configure_settings(*, require_hmac: bool = True) -> None:
     settings.API_SECRET = "test-secret"
     settings.REQUIRE_HMAC = require_hmac
     settings.TIMESTAMP_TOLERANCE_SECONDS = 120
-    settings.ENFORCE_ORIGIN_CHECK = False
 
 
 def test_normalize_timestamp_accepts_milliseconds() -> None:

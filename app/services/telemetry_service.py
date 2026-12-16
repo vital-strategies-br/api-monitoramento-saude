@@ -13,7 +13,20 @@ from app.core import messages
 from app.core.config import settings
 from app.db.repositories.telemetry_repo import TelemetryEventRepository
 from app.models.telemetry_event import ALERT_CLOSED_EVENT
-from app.schemas.telemetry import RejectedEvent, TelemetryBatchResponse, TelemetryEventIn
+from app.db.repositories.cycle_repo import CycleRepository
+from app.schemas.telemetry import (
+    DisplayEvent,
+    EventPayload,
+    FeedbackAbandonedEvent,
+    FeedbackEvent,
+    RejectedEvent,
+    RuleEvent,
+    TelemetryBatchResponse,
+    TelemetryEventIn,
+    parse_event,
+)
+from app.services.cycle_events import CycleEventProcessor
+from app.services.display_rules import ALERT_KINDS
 from app.services.exceptions import BatchTooLargeError, EmptyBatchError
 from app.utils.validation import error_field, error_message, is_storable_text
 
@@ -28,6 +41,12 @@ class _Candidate:
     event: TelemetryEventIn
     payload: dict[str, Any]
     index: int  # position in the batch, for `eventos[N]` rejections
+    parsed: EventPayload  # the payload validated for its event name
+
+    @property
+    def rule_event(self) -> RuleEvent | None:
+        """Set for the events that change the alert state."""
+        return self.parsed if isinstance(self.parsed, (DisplayEvent, FeedbackEvent)) else None
 
     def to_row(self) -> dict[str, Any]:
         return {
@@ -62,6 +81,8 @@ class TelemetryService:
 
     def __init__(self) -> None:
         self._repo = TelemetryEventRepository()
+        self._cycle_repo = CycleRepository()
+        self._cycles = CycleEventProcessor()
 
     async def receive_batch(
         self,
@@ -76,7 +97,13 @@ class TelemetryService:
 
         if candidates:
             try:
-                await self._store(db, candidates, outcome, created_by=created_by)
+                await self._reject_answers_of_other_alert_type(db, candidates, outcome)
+                inserted = await self._store(db, candidates, outcome, created_by=created_by)
+                # Same transaction: the next display query already sees the new state.
+                await self._cycles.apply(db, [
+                    c.rule_event for c in candidates.values()
+                    if c.rule_event is not None and c.event.evento_id in inserted
+                ])
                 await db.commit()
             except Exception:
                 await db.rollback()
@@ -101,6 +128,7 @@ class TelemetryService:
         for index, raw in enumerate(events):
             try:
                 event = TelemetryEventIn.model_validate(raw)
+                parsed = parse_event(event.evento, raw)
             except ValidationError as exc:
                 error = exc.errors()[0]
                 outcome.reject(raw, error_field(error) or f"eventos[{index}]", error_message(error))
@@ -118,8 +146,34 @@ class TelemetryService:
                     continue
                 closed_alerts.add(event.alerta_id)
 
-            candidates[event.evento_id] = _Candidate(event=event, payload=raw, index=index)
+            candidates[event.evento_id] = _Candidate(event=event, payload=raw, index=index, parsed=parsed)
         return candidates
+
+    async def _reject_answers_of_other_alert_type(
+        self, db: AsyncSession, candidates: dict[UUID, _Candidate], outcome: _BatchOutcome,
+    ) -> None:
+        """A V1.x answer belongs to a red alert and an A1.x to a yellow one (Final spec ch. 4).
+
+        Needs the alert's type, so it runs against the database, once per batch. An
+        unknown alerta_id is not a reason to reject (spec 8.6): its answers are kept.
+        """
+        answers = {
+            evento_id: series for evento_id, c in candidates.items()
+            if isinstance(c.parsed, (FeedbackEvent, FeedbackAbandonedEvent))
+            and (series := c.parsed.answer_series) is not None
+        }
+        if not answers:
+            return
+        methods = await self._cycle_repo.methods_of(
+            db, alerta_ids={candidates[e].event.alerta_id for e in answers},
+        )
+        for evento_id, series in answers.items():
+            candidate = candidates[evento_id]
+            method = methods.get(candidate.event.alerta_id)
+            if method is not None and series != ALERT_KINDS[method].answer_series:
+                field = "etapa1_opcao_id" if isinstance(candidate.parsed, FeedbackEvent) else "pergunta_id"
+                outcome.reject(candidate.payload, field, messages.FEEDBACK_ALERT_TYPE_MISMATCH)
+                del candidates[evento_id]
 
     async def _store(
         self,
@@ -128,8 +182,11 @@ class TelemetryService:
         outcome: _BatchOutcome,
         *,
         created_by: str,
-    ) -> None:
-        """Insert new events; classify the skipped ones as duplicate or repeated closure."""
+    ) -> set[UUID]:
+        """Insert new events; classify the skipped ones as duplicate or repeated closure.
+
+        Returns the evento_ids stored by this call.
+        """
         refused: list[_Candidate] = []
         try:
             inserted = await self._repo.insert_new(
@@ -156,6 +213,7 @@ class TelemetryService:
             else:
                 # Not stored under its own evento_id, so the closure index rejected it.
                 _reject_repeated_closure(outcome, candidate.payload, candidate.event)
+        return inserted
 
     async def _insert_each(
         self,

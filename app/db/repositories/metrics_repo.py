@@ -14,15 +14,18 @@ class MetricsRepository:
         identification_method: str | None,
         day: date,
         positive: bool,
+        reason_not_shown: str | None = None,
     ) -> None:
+        """Count one call. reason_not_shown is the display query's motivo_nao_exibir (n_a otherwise)."""
         await db.execute(
             text(
                 """
                 INSERT INTO monitoramento.metricas_diarias_endpoint
-                    (endpoint, tipo_evento, metodo_identificacao, data, total_chamadas, respostas_positivas, updated_at)
+                    (endpoint, tipo_evento, metodo_identificacao, motivo_nao_exibir, data,
+                     total_chamadas, respostas_positivas, updated_at)
                 VALUES
-                    (:endpoint, :tipo_evento, :metodo_identificacao, :data, 1, :pos, now())
-                ON CONFLICT (endpoint, tipo_evento, metodo_identificacao, data)
+                    (:endpoint, :tipo_evento, :metodo_identificacao, :motivo_nao_exibir, :data, 1, :pos, now())
+                ON CONFLICT (endpoint, tipo_evento, metodo_identificacao, motivo_nao_exibir, data)
                 DO UPDATE SET
                     total_chamadas = monitoramento.metricas_diarias_endpoint.total_chamadas + 1,
                     respostas_positivas = monitoramento.metricas_diarias_endpoint.respostas_positivas + EXCLUDED.respostas_positivas,
@@ -33,6 +36,7 @@ class MetricsRepository:
                 "endpoint": endpoint,
                 "tipo_evento": event_type,
                 "metodo_identificacao": identification_method or "n_a",
+                "motivo_nao_exibir": reason_not_shown or "n_a",
                 "data": day,
                 "pos": 1 if positive else 0,
             },

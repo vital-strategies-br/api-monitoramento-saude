@@ -40,6 +40,11 @@ class FixedWindowRateLimiter:
 
 
 rate_limiter = FixedWindowRateLimiter()
+# Management limits (contract ch. 6, Vital spec 9.2), applied by the routes.
+# Each limiter keeps one window size, so each dimension has its own instance.
+management_query_limiter = FixedWindowRateLimiter()   # GET /alertas, per usuario_id
+management_write_limiter = FixedWindowRateLimiter()   # create/remove/reactivate, per usuario_id
+management_key_limiter = FixedWindowRateLimiter()     # every management call, per API key
 
 
 class RateLimitMiddleware:

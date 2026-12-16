@@ -35,10 +35,18 @@ service = TelemetryService()
         "- `evento_id` repetido não é erro: é ignorado (vale o primeiro) e contado em `duplicados`.\n"
         "- Um segundo `alerta_encerrado` para o mesmo `alerta_id` volta em `rejeitados`.\n"
         "- `alerta_id` desconhecido não é motivo de rejeição.\n"
-        "- Validação: objeto JSON; `evento_id` e `alerta_id` UUID e não nulos; `evento` do "
-        "contrato v1; sem `alerta_tipo`, `alerta_origem`, `atualizacao_base_id` e `paciente_id`; "
-        "sem `\\u0000`, Unicode inválido, `NaN` ou `Infinity` em nenhum valor. Os demais campos "
-        "são armazenados como recebidos; `null` neles é aceito."
+        "- Validação do contrato v1 (spec 8.2 a 8.4): payload comum em todo evento "
+        "(`evento_id`, `evento`, `ocorrido_em` com fuso, `plugin_versao`, `formulario_versao`, "
+        "`alerta_id`, `atendimento_id`, `unidade_cnes` com 7 dígitos) e, exceto em "
+        "`alerta_encerrado`, `exibicao_id`, `profissional_id` e `profissional_categoria` "
+        "(enfermagem, medicina, odontologia, psicologia, outras). Campos próprios de cada evento "
+        "com os valores da spec 8.4; números e booleanos não são aceitos como texto.\n"
+        "- `feedback_enviado` segue o roteamento do modal (spec 4): pergunta da etapa 2 conforme "
+        "a resposta da etapa 1, opções da própria pergunta, sem repetição, P2-D com exatamente uma "
+        "opção, e resposta V1.x só em alerta vermelho, A1.x só em amarelo (quando o `alerta_id` é conhecido).\n"
+        "- Sem `alerta_tipo`, `alerta_origem`, `atualizacao_base_id` e `paciente_id`; sem `\\u0000`, "
+        "Unicode inválido, `NaN` ou `Infinity` em nenhum valor; os textos `undefined`, `null` e `NaN` "
+        "em identificadores contam como nulos. Campos fora do contrato são armazenados como recebidos."
     ),
     responses=TELEMETRY_RESPONSES,
 )
@@ -47,6 +55,7 @@ async def receive_events(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> TelemetryBatchResponse:
+    # ApiAuthMiddleware has already validated this header.
     # ApiAuthMiddleware has already validated this header.
     created_by = api_key_fingerprint(request.headers["x-api-key"])
     try:

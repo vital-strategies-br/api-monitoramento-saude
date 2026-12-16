@@ -37,7 +37,6 @@ def db(monkeypatch):
     monkeypatch.setattr(settings, "API_KEYS", API_KEY)
     monkeypatch.setattr(settings, "API_SECRET", SECRET)
     monkeypatch.setattr(settings, "REQUIRE_HMAC", False)
-    monkeypatch.setattr(settings, "ENFORCE_ORIGIN_CHECK", False)
     rate_limiter.reset()
 
     async def insert_all(db, *, events, created_by):
@@ -45,6 +44,10 @@ def db(monkeypatch):
 
     monkeypatch.setattr(service._repo, "insert_new", AsyncMock(side_effect=insert_all))
     monkeypatch.setattr(service._repo, "find_payloads", AsyncMock(return_value={}))
+    # The rule fold has its own tests (test_alert_service_db.py); here it only must not fail.
+    monkeypatch.setattr(service._cycles, "apply", AsyncMock())
+    # Alert types of the batch's alerts: none known unless a test says so.
+    monkeypatch.setattr(service._cycle_repo, "methods_of", AsyncMock(return_value={}))
     session = AsyncMock()
 
     async def override_db():
@@ -313,9 +316,56 @@ def test_null_required_value_is_rejected_by_name(client, event, campo):
     assert body["rejeitados"][0]["mensagem"] == messages.NULL_VALUE
 
 
-def test_null_optional_fields_are_accepted(client):
-    event = make_event(exibicao_id=None, etapa2_pergunta_id=None, etapa2_opcoes_ids=[None])
+def test_optional_counters_and_unknown_fields_accept_null(client):
+    # The display counters are optional (contract ch. 5); fields outside the contract are kept as received.
+    event = make_event(exibicao_numero_alerta=None, exibicao_numero_profissional=None, extra=None)
     assert send(client, {"eventos": [event]}).json() == {"aceitos": 1, "duplicados": 0, "rejeitados": []}
+
+
+FEEDBACK = {
+    "evento": "feedback_enviado", "feedback_id": "9b1f3a52-1f7e-4b8a-a3c6-2e4f8b9d0a11",
+    "etapa1_opcao_id": "V1.2", "etapa2_pergunta_id": "P2-B", "etapa2_opcoes_ids": ["P2-B.1"],
+}
+
+
+@pytest.mark.parametrize("overrides, campo, mensagem", [
+    ({"exibicao_id": None}, "exibicao_id", messages.NULL_VALUE),
+    ({"profissional_id": ""}, "profissional_id", "valor vazio não permitido"),
+    ({"unidade_cnes": None}, "unidade_cnes", messages.NULL_VALUE),
+    ({"ocorrido_em": "2026-10-30T10:15:00"}, "ocorrido_em", "data e hora sem fuso horário"),
+    ({**FEEDBACK, "etapa1_opcao_id": "V9"}, "etapa1_opcao_id", "valor não permitido"),
+    ({**FEEDBACK, "feedback_id": None}, "feedback_id", messages.NULL_VALUE),
+    ({**FEEDBACK, "etapa2_opcoes_ids": None}, "etapa2_opcoes_ids", messages.NULL_VALUE),
+])
+def test_state_changing_event_without_rule_fields_is_rejected(client, overrides, campo, mensagem):
+    response = send(client, {"eventos": [make_event(**overrides)]})
+    assert response.json()["rejeitados"] == [{
+        "evento_id": response.json()["rejeitados"][0]["evento_id"], "campo": campo, "mensagem": mensagem,
+    }]
+    assert response.json()["aceitos"] == 0
+
+
+def test_only_newly_stored_state_events_reach_the_rules(client, db, monkeypatch):
+    applied = AsyncMock()
+    monkeypatch.setattr(service._cycles, "apply", applied)
+    stored_before = make_event()
+    new_display = make_event()
+    new_feedback = make_event(**FEEDBACK)
+    monkeypatch.setattr(service._repo, "find_payloads", AsyncMock(
+        return_value={UUID(stored_before["evento_id"]): stored_before},
+    ))
+
+    async def insert_all_but_first(db, *, events, created_by):
+        return {e["evento_id"] for e in events} - {UUID(stored_before["evento_id"])}
+
+    service._repo.insert_new.side_effect = insert_all_but_first
+    body = send(client, {"eventos": [stored_before, new_display, new_feedback, make_event(evento="alerta_aberto")]}).json()
+
+    assert (body["aceitos"], body["duplicados"]) == (3, 1)
+    rule_events = applied.call_args.args[1]
+    assert {str(e.evento_id) for e in rule_events} == {new_display["evento_id"], new_feedback["evento_id"]}
+    feedback = next(e for e in rule_events if str(e.evento_id) == new_feedback["evento_id"])
+    assert (feedback.etapa1_opcao_id, feedback.etapa2_opcoes_ids) == ("V1.2", ["P2-B.1"])
 
 
 def test_text_undefined_is_reported_as_invalid_uuid(client):
@@ -361,3 +411,160 @@ def test_non_json_content_type_returns_422(client):
     response = send_raw(client, orjson.dumps({"eventos": [make_event()]}), content_type="text/plain")
     assert response.status_code == 422
     assert isinstance(response.json()["detail"], str)
+
+
+@pytest.mark.parametrize("field", ["profissional_id", "atendimento_id", "plugin_versao", "formulario_versao"])
+@pytest.mark.parametrize("text", ["undefined", "null", "NaN"])
+def test_rule_event_with_unset_js_value_as_text_is_rejected(client, field, text):
+    body = send(client, {"eventos": [make_event(**{field: text})]}).json()
+    assert [(r["campo"], r["mensagem"]) for r in body["rejeitados"]] == [(field, messages.NULL_VALUE)]
+
+
+def test_feedback_option_list_with_unset_item_is_rejected(client):
+    body = send(client, {"eventos": [make_event(**{**FEEDBACK, "etapa2_opcoes_ids": ["P2-B.1", "undefined"]})]}).json()
+    assert [(r["campo"], r["mensagem"]) for r in body["rejeitados"]] == [("etapa2_opcoes_ids.1", messages.NULL_VALUE)]
+
+
+# --- A: common payload of every event (spec 8.2) -----------------------------------------
+
+def rejected(client, *events):
+    return [(r["campo"], r["mensagem"]) for r in send(client, {"eventos": list(events)}).json()["rejeitados"]]
+
+
+def without(event, field):
+    return {k: v for k, v in event.items() if k != field}
+
+
+COMMON_FIELDS = ["ocorrido_em", "plugin_versao", "formulario_versao", "atendimento_id", "unidade_cnes",
+                 "exibicao_id", "profissional_id", "profissional_categoria"]
+
+
+@pytest.mark.parametrize("evento", ["alerta_aberto", "feedback_iniciado", "alerta_exibido"])
+@pytest.mark.parametrize("field", COMMON_FIELDS)
+def test_every_event_requires_the_common_payload(client, evento, field):
+    assert rejected(client, without(make_event(evento=evento), field)) == [(field, messages.VALIDATION_ERRORS["missing"])]
+
+
+def test_closure_event_does_not_need_display_fields(client):
+    closure = make_event(evento="alerta_encerrado", motivo_encerramento="limite_de_profissionais")
+    for field in ("exibicao_id", "profissional_id", "profissional_categoria"):
+        closure = without(closure, field)
+    assert rejected(client, closure) == []
+    assert rejected(client, without(closure, "unidade_cnes")) == [("unidade_cnes", messages.VALIDATION_ERRORS["missing"])]
+
+
+@pytest.mark.parametrize("categoria", ["enfermeira", "MEDICINA", ""])
+def test_professional_category_is_one_of_the_cbo_groups(client, categoria):
+    assert rejected(client, make_event(profissional_categoria=categoria)) == [
+        ("profissional_categoria", messages.VALIDATION_ERRORS["literal_error"])]
+
+
+def test_occurred_at_needs_a_time_zone(client):
+    assert rejected(client, make_event(evento="alerta_aberto", ocorrido_em="2026-10-30T10:15:00")) == [
+        ("ocorrido_em", messages.VALIDATION_ERRORS["timezone_aware"])]
+
+
+# --- E: CNES with 7 digits on every event (contract ch. 7) --------------------------------
+
+@pytest.mark.parametrize("cnes", ["123456", "12345678", "123456a", "undefined"])
+def test_unit_cnes_has_seven_digits(client, cnes):
+    assert rejected(client, make_event(evento="alerta_aberto", unidade_cnes=cnes)) == [
+        ("unidade_cnes", messages.VALIDATION_ERRORS["string_pattern_mismatch"])]
+
+
+# --- B: each event's own fields (spec 8.3, 8.4) ----------------------------------------
+
+@pytest.mark.parametrize("fields", [
+    {"evento": "orientacao_etapa_visualizada", "etapa": 1, "painel_de_acoes": False},
+    {"evento": "orientacao_fechada", "saida": "finalizar", "ultima_etapa_vista": 3, "chegou_ao_painel_de_acoes": True},
+    {"evento": "botao_acao_clicado", "botao": "guia_pratico_mulheres_violencia"},
+    {"evento": "feedback_fechado_sem_envio", "etapa_atual": 2, "pergunta_id": "P2-D"},
+    {"evento": "feedback_fechado_sem_envio", "etapa_atual": 1, "pergunta_id": "A1"},
+    {"evento": "alerta_encerrado", "motivo_encerramento": "negou_explicitamente", "feedback_id": str(uuid4())},
+])
+def test_valid_own_fields_are_accepted(client, fields):
+    assert rejected(client, make_event(**fields)) == []
+
+
+@pytest.mark.parametrize("fields, campo, mensagem", [
+    ({"evento": "orientacao_etapa_visualizada", "etapa": "1", "painel_de_acoes": True}, "etapa", "int_type"),
+    ({"evento": "orientacao_etapa_visualizada", "etapa": 0, "painel_de_acoes": True}, "etapa", "greater_than_equal"),
+    ({"evento": "orientacao_etapa_visualizada", "etapa": 1, "painel_de_acoes": "true"}, "painel_de_acoes", "bool_type"),
+    ({"evento": "orientacao_etapa_visualizada", "etapa": 1}, "painel_de_acoes", "missing"),
+    ({"evento": "orientacao_fechada", "saida": "sair", "ultima_etapa_vista": 1, "chegou_ao_painel_de_acoes": False},
+     "saida", "literal_error"),
+    ({"evento": "botao_acao_clicado", "botao": "registro_de_feedback"}, "botao", "literal_error"),
+    ({"evento": "feedback_fechado_sem_envio", "etapa_atual": 3, "pergunta_id": "P2-D"}, "etapa_atual", "literal_error"),
+    ({"evento": "alerta_encerrado", "motivo_encerramento": "removido"}, "motivo_encerramento", "literal_error"),
+    ({"evento": "alerta_exibido", "exibicao_numero_alerta": 0}, "exibicao_numero_alerta", "greater_than_equal"),
+])
+def test_invalid_own_fields_are_rejected_by_name(client, fields, campo, mensagem):
+    assert rejected(client, make_event(**fields)) == [(campo, messages.VALIDATION_ERRORS[mensagem])]
+
+
+@pytest.mark.parametrize("etapa, pergunta", [(1, "P2-A"), (2, "V1")])
+def test_abandoned_feedback_step_must_match_its_question(client, etapa, pergunta):
+    event = make_event(evento="feedback_fechado_sem_envio", etapa_atual=etapa, pergunta_id=pergunta)
+    assert rejected(client, event) == [("pergunta_id", messages.QUESTION_STEP_MISMATCH)]
+
+
+# --- C: feedback the modal can produce (Final spec ch. 4) ---------------------------------
+
+def feedback(option, question, options):
+    return make_event(**{**FEEDBACK, "feedback_id": str(uuid4()), "etapa1_opcao_id": option,
+                         "etapa2_pergunta_id": question, "etapa2_opcoes_ids": options})
+
+
+@pytest.mark.parametrize("option, question, options", [
+    ("V1.1", "P2-A", ["P2-A.2", "P2-A.4"]),
+    ("V1.2", "P2-B", []),
+    ("V1.3", "P2-C", ["P2-C.1"]),
+    ("V1.5", "P2-D", ["P2-D.3"]),
+    ("A1.1", "P2-A", ["P2-A.1"]),   # decided: yellow A1.1 opens P2-A (fix S2)
+    ("A1.3", None, []),
+    ("A1.4", None, []),
+])
+def test_feedback_routes_of_the_modal_are_accepted(client, option, question, options):
+    assert rejected(client, feedback(option, question, options)) == []
+
+
+@pytest.mark.parametrize("option, question, options, campo, mensagem", [
+    ("V1.2", "P2-A", [], "etapa2_pergunta_id", messages.FEEDBACK_QUESTION_MISMATCH),
+    ("A1.3", "P2-C", [], "etapa2_pergunta_id", messages.FEEDBACK_QUESTION_MISMATCH),
+    ("V1.5", None, [], "etapa2_pergunta_id", messages.FEEDBACK_QUESTION_MISMATCH),
+    ("V1.2", "P2-B", ["P2-A.2"], "etapa2_opcoes_ids", messages.FEEDBACK_OPTION_MISMATCH),   # referral hidden (CA-11)
+    ("V1.1", "P2-A", ["P2-A.9"], "etapa2_opcoes_ids", messages.FEEDBACK_OPTION_MISMATCH),
+    ("A1.4", None, ["P2-C.1"], "etapa2_opcoes_ids", messages.FEEDBACK_OPTION_MISMATCH),
+    ("V1.1", "P2-A", ["P2-A.1", "P2-A.1"], "etapa2_opcoes_ids", messages.FEEDBACK_OPTION_REPEATED),
+    ("V1.5", "P2-D", [], "etapa2_opcoes_ids", messages.FEEDBACK_SINGLE_CHOICE),                # CA-13
+    ("A1.5", "P2-D", ["P2-D.1", "P2-D.2"], "etapa2_opcoes_ids", messages.FEEDBACK_SINGLE_CHOICE),
+])
+def test_feedback_the_modal_cannot_produce_is_rejected(client, option, question, options, campo, mensagem):
+    assert rejected(client, feedback(option, question, options)) == [(campo, mensagem)]
+
+
+def test_answers_must_match_the_alert_type(client, monkeypatch):
+    red, yellow, unknown = uuid4(), uuid4(), uuid4()
+    monkeypatch.setattr(service._cycle_repo, "methods_of", AsyncMock(return_value={
+        red: "notificacao_sinan", yellow: "modelo_classificacao_provavel",
+    }))
+    events = [
+        {**feedback("V1.1", "P2-A", []), "alerta_id": str(red)},                    # ok
+        {**feedback("A1.3", None, []), "alerta_id": str(red)},                      # yellow answer on red
+        {**feedback("V1.3", "P2-C", []), "alerta_id": str(yellow)},                 # red answer on yellow
+        {**feedback("V1.3", "P2-C", []), "alerta_id": str(unknown)},                # unknown alert: kept
+        make_event(evento="feedback_fechado_sem_envio", etapa_atual=1, pergunta_id="V1", alerta_id=str(yellow)),
+        make_event(evento="feedback_fechado_sem_envio", etapa_atual=2, pergunta_id="P2-C", alerta_id=str(yellow)),
+    ]
+    body = send(client, {"eventos": events}).json()
+    assert (body["aceitos"], [(r["evento_id"], r["campo"], r["mensagem"]) for r in body["rejeitados"]]) == (3, [
+        (events[1]["evento_id"], "etapa1_opcao_id", messages.FEEDBACK_ALERT_TYPE_MISMATCH),
+        (events[2]["evento_id"], "etapa1_opcao_id", messages.FEEDBACK_ALERT_TYPE_MISMATCH),
+        (events[4]["evento_id"], "pergunta_id", messages.FEEDBACK_ALERT_TYPE_MISMATCH),
+    ])
+    assert service._cycle_repo.methods_of.await_count == 1                         # one lookup per batch
+
+
+def test_batch_without_answers_does_not_look_up_alert_types(client):
+    send(client, {"eventos": [make_event(), make_event(evento="alerta_aberto")]})
+    service._cycle_repo.methods_of.assert_not_awaited()

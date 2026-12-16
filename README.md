@@ -24,6 +24,15 @@ keys and secrets only in `.env`, which is gitignored.
 
 ## Authentication (X-API-Key + HMAC)
 
+Only Pitang's backend calls the API (Vital spec 9.1). Every call goes through, in
+order: the API key, the source IP allowed for that key (`API_KEY_ALLOWED_IPS`,
+403 otherwise; `REQUIRE_IP_ALLOWLIST=true` refuses keys without a list and is
+mandatory in production), then the HMAC signature. The API answers no CORS and
+applies no `Origin` rule. Every rejection is logged as `acesso_rejeitado` with the
+key's fingerprint (never the key) and the path (never the query string);
+`AUTH_REJECTION_ALERT_THRESHOLD` rejections in a row from the same key log an
+ERROR `rejeicoes_consecutivas` for monitoring to alert on.
+
 Routes that are **not** exempt require the header:
 - `X-API-Key`: one of the keys in `API_KEYS` (comma-separated)
 
@@ -58,7 +67,10 @@ changes, run that script and reflect the list in the export.
 The `scripts/load_parquet.py` script loads offline results into the database. The loader dependencies are already installed in the image.
 
 The load is an idempotent upsert: the parquet is the source of truth for `gera_alerta`,
-and `data_identificacao` only moves forward. Running the same parquet twice does not duplicate anything.
+and `data_identificacao` is immutable: since V13 a new identification date inserts a new event instead of
+updating the existing one (a trigger rejects any change to the date). Running the same parquet twice does not duplicate anything.
+The optional `cnes_registro` column holds the CNES of the unit behind the record: the SINAN notifying unit,
+or the primary care unit of the e-SUS APS visit.
 Use `--dry-run` before the real load — it runs everything with the constraints and rolls back
 at the end, also reporting how many events already in the database had no alert even though
 the parquet indicates one.
@@ -112,7 +124,8 @@ identifies the source database record and remains a string. The identification
 date uses `YYYY-MM-DD`. When no alert is found, `relacionado` is `false` and
 all five other response fields are `null`.
 
-`monitoramento.alerta` identifies the source event. Each positive request creates
+Since V13, `alerta_id` is the current **alert cycle** of the patient and alert
+definition (see below), not a fixed id per source event. Each positive request creates
 an `alerta_resposta` with the endpoint, timestamp and a snapshot of the returned
 identification details. `alerta_resposta_identificador` records every distinct,
 normalized identifier submitted with that request, including unmatched identifiers;
@@ -223,4 +236,92 @@ Go-live order for the rate limit (spec 8.6 and 10.2):
 ```bash
 pip install .[dev]
 pytest
+```
+
+
+## Alert service (migration V13)
+
+The API decides whether an alert is displayed, keeps the state and lets
+Integra.aí administrators manage alerts (Vital spec "ClarIA alert service" and
+the integration contract with Pitang). `POST /api/v1/relacao/violencia` is unchanged.
+The schema follows design V2 in `docs/diagrams/db-model-v2.mmd`, the source of truth (a test
+checks the migrated schema has exactly its tables and columns)
+(flow: `alert-flow-v2.mmd`, rules: `display-rules-v2.mmd`).
+
+| Route | Purpose |
+|---|---|
+| `POST /api/v1/alertas/exibicao` | Display decision for one professional in one unit: `exibir`, `motivo_nao_exibir`. Read only. |
+| `POST /api/v1/telemetria/eventos` | Events. `alerta_exibido` and `feedback_enviado` now change the state, in the same transaction. |
+| `GET /api/v1/alertas?cpf=&usuario_id=` | Cycle history of one CPF. Query string masked in logs, `Cache-Control: no-store` on every response. |
+| `POST /api/v1/alertas` | Create an active alert (`tipo`, `origem`, optional `unidade_notificadora_cnes`, stored as the alert's `cnes_registro`). |
+| `POST /api/v1/alertas/{alerta_id}/remover` | `ativo` -> `removido_manual`. |
+| `POST /api/v1/alertas/{alerta_id}/reativar` | New cycle from `encerrado_regra` / `removido_manual`; rules restart. |
+
+**Cycles.** Each alert is a cycle (`alert_cycle`) with state `ativo`,
+`encerrado_regra`, `removido_manual` or `substituido`. Every cycle points to its
+source event (`individuo_evento`); an alert created by an administrator gets its
+own event with `origem_carga = manual`, which the loader never updates. A base
+update (a new identification, i.e. a new event) starts a new cycle with a new
+`alerta_id`, linked to the one it replaced by `anterior_id`; the loader calls
+`monitoramento.sincronizar_ciclos(<rules version>)` after each load. Reloading the
+same data changes nothing, so a manual removal survives until the base really
+changes. V13 keeps every `alerta_id` already sent to Pitang.
+
+**Rules.** `app/services/display_rules.py` implements spec chapter 5, with the
+working proposals for D1–D10. The alert types and priorities (`ALERT_KINDS`)
+and the limits (3 for red e-SUS APS after V1.4, 4 for yellow) live in that
+file, keyed by `RULES_VERSION`. Each cycle pins the version it started with
+(`regras_versao`): to change a limit, add a new version instead of editing `v1`.
+
+**State from events.** `alerta_exibido` and `feedback_enviado` are recorded as
+rows of `display` and `feedback`, and nothing derived is stored: the
+professionals who saw an alert, its last answer and the extra display owed after
+V1.3/V1.4 (until that professional's next display) are computed from those rows,
+so the result does not depend on the order events arrive in. A closure is
+recorded once, on the cycle, at the event that causes it; Pitang no longer
+sends `alerta_encerrado`: Vital writes it in `telemetria_evento` (`created_by =
+servico_alertas`), once per alert, for rule closures and manual removals, with
+`motivo_encerramento`, the `feedback_id` that caused it when an answer did (V1.3,
+A1.3, or V1.4 at the red limit) and `evento_causador_id`.
+
+**Event validation (contract version 1, Final spec 8.2–8.4 and ch. 4).** Every
+event must carry the common payload (`ocorrido_em` with time zone, `plugin_versao`,
+`formulario_versao`, `atendimento_id`, `unidade_cnes` with 7 digits and, except
+`alerta_encerrado`, `exibicao_id`, `profissional_id`, `profissional_categoria`)
+and its own fields with the values of 8.4 (`botao`, `saida`, `etapa`...).
+`feedback_enviado` must follow the modal's routing, and a V1.x answer must be on a
+red alert, an A1.x answer on a yellow one. Anything else comes back in `rejeitados`
+naming the field. Events stored before these rules that do not meet them are
+counted as `invalidos` by the replay script and not applied.
+
+**After deploying V13**, fold the telemetry already stored (pilot history):
+
+```bash
+python scripts/reprocessar_telemetria.py --dry-run
+python scripts/reprocessar_telemetria.py
+```
+
+It is idempotent and ends by re-checking every active cycle against the rules.
+
+**Answers and counts.** Each display decision about an evaluated alert is a row
+of `alerta_resposta` (with `profissional_id`, `unidade_cnes`, `atendimento_id`,
+`exibir`, `motivo_nao_exibir`; never the submitted identifiers), alongside the
+`/relacao` answers. `metricas_diarias_endpoint` counts every display query by
+`motivo_nao_exibir`, including patients with no alert.
+
+**Management limits** (per worker process, 429 with `Retry-After`): queries per
+`usuario_id` (`MANAGEMENT_QUERY_LIMIT_PER_HOUR`, 30), create/remove/reactivate per
+`usuario_id` (`MANAGEMENT_WRITE_LIMIT_PER_HOUR`, 30) and every management call per
+API key (`MANAGEMENT_KEY_LIMIT_PER_HOUR`, 600). Refused calls are not executed nor audited.
+
+**Audit.** Every management call writes `audit_log` (append only, enforced by
+trigger, each row chained by `sha256` of the previous one), including refused calls.
+
+**Tests against PostgreSQL.** `tests/test_alert_service_db.py` covers the spec
+scenarios end to end; it drops and recreates the `monitoramento` schema, so use
+a disposable database:
+
+```bash
+docker run -d --rm --name alertas-pg -p 55432:5432 -e POSTGRES_PASSWORD=pg -e POSTGRES_DB=t postgres:16
+TEST_DATABASE_URL=postgresql+psycopg://postgres:pg@localhost:55432/t pytest
 ```

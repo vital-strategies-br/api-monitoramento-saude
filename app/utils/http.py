@@ -1,3 +1,5 @@
+import ipaddress
+
 from starlette.responses import JSONResponse
 from starlette.types import Scope
 
@@ -16,14 +18,27 @@ def is_public_path(path: str) -> bool:
 
 
 def is_public_request(method: str, path: str) -> bool:
-    """CORS pre-flight and public paths skip auth, rate limit and body limit."""
-    return method == "OPTIONS" or is_public_path(path)
+    """Public paths skip auth, rate limit and body limit.
+
+    OPTIONS is not exempt: the API answers no CORS (Vital spec 9.1), so a
+    browser pre-flight is just another unauthenticated call.
+    """
+    return is_public_path(path)
 
 
 def client_ip(scope: Scope) -> str:
     # Uvicorn already resolves X-Forwarded-For for proxies in FORWARDED_ALLOW_IPS.
     client = scope.get("client")
     return client[0] if client else ""
+
+
+def client_ip_address(scope: Scope) -> str | None:
+    """The client IP when it is a real address (test clients send a host name), else None."""
+    ip = client_ip(scope)
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return None
 
 
 def error_response(status_code: int, detail: str, headers: dict[str, str] | None = None) -> JSONResponse:
