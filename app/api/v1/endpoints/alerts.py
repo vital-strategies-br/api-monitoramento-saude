@@ -64,7 +64,7 @@ def _display_response(answer: DisplayAnswer) -> ExibicaoResponse:
         relacionado=True,
         motivo_nao_exibir=None,
         alerta_id=cycle.state.alerta_id,
-        metodo_identificacao=cycle.state.codigo,  # type: ignore[arg-type]
+        metodo_identificacao=cycle.state.codigo,
         data_identificacao=cycle.data_identificacao.isoformat(),
         banco_origem_identificacao=cycle.banco_origem_identificacao,
         id_registro_identificacao=cycle.id_registro_identificacao,
@@ -138,16 +138,16 @@ def _ciclo(cycle: CycleRow) -> CicloAlerta:
     state = cycle.state
     return CicloAlerta(
         alerta_id=state.alerta_id,
-        tipo=cycle.tipo,  # type: ignore[arg-type]
-        metodo_identificacao=state.codigo,  # type: ignore[arg-type]
-        estado=state.estado,  # type: ignore[arg-type]
+        tipo=cycle.tipo,
+        metodo_identificacao=state.codigo,
+        estado=state.estado,
         data_identificacao=cycle.data_identificacao,
         criado_em=cycle.criado_em,
         encerrado_em=cycle.encerrado_em,
-        motivo_encerramento=state.motivo_encerramento,  # type: ignore[arg-type]
+        motivo_encerramento=state.motivo_encerramento,
         # Last manual action on the cycle: removal, else how it started.
         acao_manual=("remocao" if state.motivo_encerramento == MOTIVO_REMOVIDO_MANUAL
-                     else _MANUAL_ACTIONS.get(cycle.inicio_ciclo)),  # type: ignore[arg-type]
+                     else _MANUAL_ACTIONS.get(cycle.inicio_ciclo)),
         profissionais_que_viram=state.profissionais_vistos,
         reativado_de=cycle.reativado_de,
     )

@@ -67,12 +67,12 @@ keep_nulls_in_examples(app)
 
 
 @app.get("/health", tags=["health"])
-async def health():
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.get("/health/db", tags=["health"])
-async def health_db():
+async def health_db() -> dict[str, str]:
     ok = await db_ping()
     return (
         {"status": "ok", "database": "up"}

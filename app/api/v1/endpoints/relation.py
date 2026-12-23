@@ -3,7 +3,7 @@ from typing import List, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -35,7 +35,7 @@ class Identificador(BaseModel):
 
     @field_validator("valor")
     @classmethod
-    def normalize_value(cls, v: str, info):
+    def normalize_value(cls, v: str, info: ValidationInfo) -> str:
         id_type = info.data.get("tipo")
         if id_type in {"cpf", "cns"}:
             return "".join(ch for ch in v if ch.isdigit())
@@ -49,7 +49,7 @@ class RelacaoRequest(BaseModel):
     )
 
     @model_validator(mode="after")
-    def validate_identifier_limit(self):
+    def validate_identifier_limit(self) -> "RelacaoRequest":
         if not self.identificadores:
             raise ValueError("É necessário informar ao menos um identificador")
         if len(self.identificadores) > 10:
@@ -130,13 +130,14 @@ class RelationConflictError(BaseModel):
     },
 )
 async def relacao(
+    *,
     tipo_evento: EventType = Path(
         ...,
         description="Tipo do evento que será consultado.",
         examples=["violencia"],
     ),
-    payload: RelacaoRequest = ...,
-    request: Request = ...,
+    payload: RelacaoRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> RelacaoResponse:
     identifier_pairs = [(i.tipo, i.valor) for i in payload.identificadores]
