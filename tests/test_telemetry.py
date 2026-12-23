@@ -292,7 +292,7 @@ def batch(*events: bytes) -> bytes:
     (b"", "corpo da requisição ausente"),
     (b"undefined", "JSON malformado"),
     (b"{'eventos': []}", "JSON malformado"),
-    (batch(with_member(EXAMPLE_EVENT, b'"x": ' + b"[" * 5000 + b"]" * 5000)), "JSON malformado"),
+    (batch(with_member(EXAMPLE_EVENT, b'"x": ' + b"[" * 100_000 + b"]" * 100_000)), "JSON malformado"),
     (b'{"eventos": ["\xff\xfe"]}', "JSON malformado"),
 ])
 def test_unparseable_or_null_body_returns_422_never_500(client, body, detail):
