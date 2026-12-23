@@ -47,7 +47,8 @@ class RelationService:
                         "event": "identificadores_conflitantes",
                         "tipo_evento": event_type,
                         "individuos": individuals,
-                        "pares": identifier_pairs,
+                        # Types only: CPF and CNS values never reach a log (contract ch. 7).
+                        "tipos_identificador": sorted({kind for kind, _ in identifier_pairs}),
                     }
                 ).decode()
             )

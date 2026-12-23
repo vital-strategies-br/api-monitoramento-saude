@@ -1,8 +1,9 @@
+from http import HTTPStatus
 from typing import List, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -34,7 +35,7 @@ class Identificador(BaseModel):
 
     @field_validator("valor")
     @classmethod
-    def normalize_value(cls, v: str, info):
+    def normalize_value(cls, v: str, info: ValidationInfo) -> str:
         id_type = info.data.get("tipo")
         if id_type in {"cpf", "cns"}:
             return "".join(ch for ch in v if ch.isdigit())
@@ -48,7 +49,7 @@ class RelacaoRequest(BaseModel):
     )
 
     @model_validator(mode="after")
-    def validate_identifier_limit(self):
+    def validate_identifier_limit(self) -> "RelacaoRequest":
         if not self.identificadores:
             raise ValueError("É necessário informar ao menos um identificador")
         if len(self.identificadores) > 10:
@@ -122,21 +123,21 @@ class RelationConflictError(BaseModel):
         "A resposta é `relacionado=true` quando há pelo menos um registro de evento para o mesmo indivíduo associado."
         "O campo `metodo_identificacao` indica o método utilizado para estabelecer a relação."
     ),
+    # 401, 403, 413, 429 and 500 are documented for every route in app/api/v1/responses.py.
     responses={
-        401: {"description": "Não autorizado (API Key/HMAC ausentes ou inválidos)."},
-        409: {"description": "Identificadores correspondem a mais de um indivíduo."},
-        422: {"description": "Erro de validação do payload."},
-        500: {"description": "Erro interno."},
+        HTTPStatus.CONFLICT: {"description": "Identificadores correspondem a mais de um indivíduo."},
+        HTTPStatus.UNPROCESSABLE_ENTITY: {"description": "Erro de validação do payload."},
     },
 )
 async def relacao(
+    *,
     tipo_evento: EventType = Path(
         ...,
         description="Tipo do evento que será consultado.",
         examples=["violencia"],
     ),
-    payload: RelacaoRequest = ...,
-    request: Request = ...,
+    payload: RelacaoRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> RelacaoResponse:
     identifier_pairs = [(i.tipo, i.valor) for i in payload.identificadores]
@@ -150,7 +151,7 @@ async def relacao(
         )
     except ConflictingIdentifiersError as e:
         raise HTTPException(
-            status_code=409,
+            status_code=HTTPStatus.CONFLICT,
             detail={"code": "IDENTIFICADORES_CONFLITANTES", "message": str(e)},
         )
 
@@ -164,5 +165,6 @@ async def relacao(
         metodo_identificacao=event.metodo_identificacao,
         data_identificacao=str(event.data_identificacao),
         banco_origem_identificacao=event.banco_origem_identificacao,
-        id_registro_identificacao=event.id_registro_identificacao,
+        # An admin-created alert's event carries a placeholder record id: never expose it.
+        id_registro_identificacao=None if event.origem_carga == "manual" else event.id_registro_identificacao,
     )

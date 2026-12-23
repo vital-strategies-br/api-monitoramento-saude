@@ -33,7 +33,9 @@ loader = [
 [tool.mypy]
 python_version = "3.13"
 strict = true
+plugins = ["pydantic.mypy"]
 ignore_missing_imports = true
+explicit_package_bases = true
 
 [build-system]
 requires = ["setuptools>=70"]
